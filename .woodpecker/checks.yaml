@@ -1,0 +1,15 @@
+labels:
+  platform: linux/amd64
+  backend: docker
+
+when:
+  event: [push, pull_request]
+
+steps:
+  - name: rust-tests
+    image: rust:1.100.1
+    commands:
+      - apt-get update && apt-get install -y --no-install-recommends pkg-config clang libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libfontconfig1-dev libssl-dev
+      - rustup component add clippy
+      - cargo test --all-features --locked
+      - cargo clippy --all-targets --all-features --locked -- -D warnings
