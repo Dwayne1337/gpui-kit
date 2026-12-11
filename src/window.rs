@@ -244,6 +244,17 @@ impl Default for WindowControlsPosition {
     }
 }
 
+/// Keep the previous Metal drawable at its original scale during native resizing.
+/// Call once after creating a window, before its first frame. AppKit otherwise
+/// stretches the old drawable between layout and presentation, making fixed-size
+/// cards and text jump until the next frame arrives. No-op outside macOS.
+pub fn stabilize_window_resize(window: &Window) {
+    #[cfg(all(target_os = "macos", feature = "macos-window"))]
+    macos::stabilize_window_resize(window);
+    #[cfg(not(all(target_os = "macos", feature = "macos-window")))]
+    let _ = window;
+}
+
 /// Show or hide native macOS window controls (traffic lights) and restore custom traffic light
 /// positioning after AppKit lays out the titlebar. No-op on non-macOS platforms.
 pub fn set_window_controls_visible(window: &Window, visible: bool, pos: WindowControlsPosition) {
@@ -351,6 +362,23 @@ mod macos {
     use raw_window_handle::HasWindowHandle;
 
     use super::WindowControlsPosition;
+
+    pub fn stabilize_window_resize(window: &Window) {
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let raw_window_handle::RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            // SAFETY: GPUI owns the view and backing layer; this runs on its UI
+            // thread and borrows both only for this synchronous configuration.
+            unsafe {
+                let view = handle.ns_view.as_ptr() as *mut objc2::runtime::AnyObject;
+                let layer: *mut objc2::runtime::AnyObject = msg_send![view, layer];
+                if !layer.is_null() {
+                    let gravity = objc2_foundation::NSString::from_str("topLeft");
+                    let _: () = msg_send![layer, setContentsGravity: &*gravity];
+                }
+            }
+        }
+    }
 
     pub fn set_window_controls_visible(
         window: &Window,
