@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::{App, RenderImage};
+use gpui::{App, FutureExt, RenderImage, WindowId};
 use image::{Frame, ImageDecoder};
 use sha2::{Digest, Sha256};
 use smallvec::smallvec;
@@ -120,6 +120,8 @@ pub struct ImageCache {
     downloads: tokio::sync::Semaphore,
     failures: moka::sync::Cache<String, ()>,
     fallback: Mutex<Option<FallbackResolver>>,
+    changes: tokio::sync::watch::Sender<()>,
+    waiters: Arc<Mutex<HashSet<(WindowId, String)>>>,
 }
 
 struct CacheState {
@@ -132,6 +134,7 @@ struct CacheState {
 /// that future must release the claim, just like normal completion does.
 struct InFlightClaim<'a> {
     state: &'a Mutex<CacheState>,
+    changes: &'a tokio::sync::watch::Sender<()>,
     key: String,
 }
 
@@ -142,6 +145,24 @@ impl Drop for InFlightClaim<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .in_flight
+            .remove(&self.key);
+        // Publish after releasing the claim, including cancellation. A visible
+        // image may be waiting on a prefetch, another window or a free slot.
+        self.changes.send_replace(());
+    }
+}
+
+/// One completion/cooldown waiter per window and image, shared across redraws.
+struct ImageWaiter {
+    waiters: Arc<Mutex<HashSet<(WindowId, String)>>>,
+    key: (WindowId, String),
+}
+
+impl Drop for ImageWaiter {
+    fn drop(&mut self) {
+        self.waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.key);
     }
 }
@@ -203,6 +224,8 @@ impl ImageCache {
                 .time_to_live(IMAGE_RETRY_INTERVAL)
                 .build(),
             fallback: Mutex::new(None),
+            changes: tokio::sync::watch::channel(()).0,
+            waiters: Arc::new(Mutex::new(HashSet::new())),
             inner: Mutex::new(CacheState {
                 in_flight: HashSet::new(),
                 avatar_attempts: HashMap::new(),
@@ -285,6 +308,7 @@ impl ImageCache {
         let key = request.key();
         let claim = InFlightClaim {
             state: &self.inner,
+            changes: &self.changes,
             key: key.clone(),
         };
         async move {
@@ -347,41 +371,58 @@ impl ImageCache {
         let url = url.into();
         gpui::ImageSource::Custom(Arc::new(move |window, cx| {
             cache.release_evicted(cx);
-            match cache.get_or_claim_sized(&url, max_dimension) {
-                Ok(Some(image)) => Some(Ok(image)),
+            // Subscribe before checking/claiming so a fast completion cannot
+            // fall between observing a miss and registering for its wakeup.
+            let mut changes = cache.changes.subscribe();
+            let request = match cache.get_or_claim_sized(&url, max_dimension) {
+                Ok(Some(image)) => return Some(Ok(image)),
                 Ok(None) => None,
-                Err(request) => {
-                    let key = request.key();
-                    let cache = cache.clone();
-                    let runtime = runtime.clone();
-                    let owner = window.current_view();
-                    window
-                        .spawn(cx, async move |cx| {
-                            let loader = cache.clone();
-                            let _ = runtime
-                                .spawn(async move {
-                                    loader.fetch_and_store_sized(request).await;
-                                })
-                                .await;
-                            let _ = cx.update(|window, cx| {
+                Err(request) => Some(request),
+            };
+            if let Some(request) = request {
+                let loader = cache.clone();
+                // Loading belongs to the shared cache, not the first window
+                // that happens to request it. Every waiting window observes it.
+                runtime.spawn(async move {
+                    loader.fetch_and_store_sized(request).await;
+                });
+            }
+            let key = (
+                window.window_handle().window_id(),
+                ImageRequest {
+                    url: url.clone(),
+                    max_dimension: max_dimension.clamp(1, 1280),
+                }
+                .key(),
+            );
+            if cache.waiters.lock().unwrap().insert(key.clone()) {
+                let waiter = ImageWaiter {
+                    waiters: cache.waiters.clone(),
+                    key,
+                };
+                let cache = Arc::downgrade(&cache);
+                let owner = window.current_view();
+                window
+                    .spawn(cx, async move |cx| {
+                        // Completion also frees capacity for queued visible cards.
+                        // The timeout rechecks failed images once their cooldown
+                        // expires, even when no other work or user input arrives.
+                        let _ = changes
+                            .changed()
+                            .with_timeout(IMAGE_RETRY_INTERVAL, cx.background_executor())
+                            .await;
+                        drop(waiter);
+                        let _ = cx.update(|window, cx| {
+                            if let Some(cache) = cache.upgrade() {
                                 cache.release_evicted(cx);
                                 cx.notify(owner);
                                 window.refresh();
-                            });
-                            // One delayed redraw per failed attempt permits recovery
-                            // even when an otherwise idle page has no further input.
-                            if cache.failures.contains_key(&key) {
-                                cx.background_executor().timer(IMAGE_RETRY_INTERVAL).await;
-                                let _ = cx.update(|window, cx| {
-                                    cx.notify(owner);
-                                    window.refresh();
-                                });
                             }
-                        })
-                        .detach();
-                    None
-                }
+                        });
+                    })
+                    .detach();
             }
+            None
         }))
     }
 
@@ -528,6 +569,7 @@ impl ImageCache {
         let key = format!("avatar:{identity}");
         let claim = InFlightClaim {
             state: &self.inner,
+            changes: &self.changes,
             key: key.clone(),
         };
         async move {
@@ -1102,10 +1144,8 @@ mod avatar_tests {
 
     #[tokio::test]
     async fn cached_posters_decode_while_all_download_slots_are_busy() {
-        let directory = std::env::temp_dir().join(format!(
-            "velorra-download-isolation-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("velorra-download-isolation-{}", std::process::id()));
         let cache = ImageCache::new(directory.clone());
         let mut bytes = Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(16, 16)
@@ -1163,8 +1203,7 @@ mod avatar_tests {
 
     #[test]
     fn scrolling_cannot_queue_unbounded_image_requests() {
-        let directory =
-            std::env::temp_dir().join(format!("velorra-claims-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("velorra-claims-{}", std::process::id()));
         let cache = ImageCache::new(directory.clone());
         let claimed = (0..1000)
             .filter(|index| {
@@ -1181,8 +1220,7 @@ mod avatar_tests {
 
     #[tokio::test]
     async fn moka_enforces_the_decoded_byte_budget_and_reports_gpu_retirements() {
-        let directory =
-            std::env::temp_dir().join(format!("velorra-budget-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("velorra-budget-{}", std::process::id()));
         let cache = ImageCache::with_memory_budget(directory.clone(), 40_000);
         for index in 0..10 {
             let key = format!("poster-{index}");
@@ -1315,6 +1353,171 @@ mod visible_frame_tests {
                     .size(px(1.0)),
                 )
         }
+    }
+
+    struct WaitingImageHost {
+        images: Arc<ImageCache>,
+        runtime: tokio::runtime::Handle,
+    }
+
+    impl Render for WaitingImageHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(div().size(px(100.0)).child(self.images.visible_image(
+                    "prefetched-poster",
+                    128,
+                    self.runtime.clone(),
+                    0.0,
+                )))
+        }
+    }
+
+    #[gpui::test]
+    async fn externally_started_artwork_repaints_an_idle_window(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("velorra-prefetch-frame-{}", std::process::id()));
+        let images = ImageCache::new(directory.clone());
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            16,
+            16,
+            image::Rgba([1, 2, 3, 255]),
+        ))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+        std::fs::write(images.disk_path("prefetched-poster"), bytes.into_inner()).unwrap();
+        // Library prefetch starts before the visible card can own the request.
+        let request = images
+            .get_or_claim_sized("prefetched-poster", 128)
+            .unwrap_err();
+        let cache = images.clone();
+        let handle = runtime.handle().clone();
+        let first_images = images.clone();
+        let first_handle = handle.clone();
+        let (_, first) = cx.add_window_view(move |_, _| WaitingImageHost {
+            images: first_images,
+            runtime: first_handle,
+        });
+        let mut first = first.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| WaitingImageHost {
+            images,
+            runtime: handle,
+        });
+        cx.run_until_parked();
+        assert_eq!(cache.waiters.lock().unwrap().len(), 2);
+        for _ in 0..5 {
+            first.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            cache.waiters.lock().unwrap().len(),
+            2,
+            "redraws must not duplicate pending subscriptions"
+        );
+        runtime.block_on(cache.fetch_and_store_sized(request));
+        let image = cache
+            .get_or_claim_sized("prefetched-poster", 128)
+            .unwrap()
+            .unwrap();
+        // No focus, resize, pointer event, notification or manual redraw.
+        cx.run_until_parked();
+        assert!(
+            cx.update(|window, _| window.has_image_frame_atlas_entry(image.id, 0)),
+            "a completed prefetch must paint without waiting for user input"
+        );
+        assert!(
+            first.update(|window, _| window.has_image_frame_atlas_entry(image.id, 0)),
+            "every window waiting on the same image must paint"
+        );
+        assert!(cache.waiters.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[gpui::test]
+    async fn cancelled_prefetch_releases_capacity_and_wakes_queued_artwork(
+        cx: &mut TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("velorra-queued-frame-{}", std::process::id()));
+        let images = ImageCache::new(directory.clone());
+        let requests: Vec<_> = (0..MAX_PENDING_REQUESTS)
+            .map(|i| {
+                images
+                    .get_or_claim_sized(&format!("busy-{i}"), 128)
+                    .unwrap_err()
+            })
+            .collect();
+        let cache = images.clone();
+        let handle = runtime.handle().clone();
+        let (_, cx) = cx.add_window_view(move |_, _| WaitingImageHost {
+            images,
+            runtime: handle,
+        });
+        cx.run_until_parked();
+        assert!(
+            !cache
+                .inner
+                .lock()
+                .unwrap()
+                .in_flight
+                .contains("image:128:prefetched-poster")
+        );
+        drop(cache.fetch_and_store_sized(requests.into_iter().next().unwrap()));
+        cx.run_until_parked();
+        assert!(
+            cache
+                .inner
+                .lock()
+                .unwrap()
+                .in_flight
+                .contains("image:128:prefetched-poster"),
+            "freeing a slot must wake cards that could not start a request"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[gpui::test]
+    async fn failed_prefetch_retries_after_cooldown_without_input(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("velorra-retry-frame-{}", std::process::id()));
+        let images = ImageCache::new(directory.clone());
+        let request = images
+            .get_or_claim_sized("prefetched-poster", 128)
+            .unwrap_err();
+        let cache = images.clone();
+        let handle = runtime.handle().clone();
+        let (_, cx) = cx.add_window_view(move |_, _| WaitingImageHost {
+            images,
+            runtime: handle,
+        });
+        runtime.block_on(cache.fetch_and_store_sized(request));
+        cx.run_until_parked();
+        let key = "image:128:prefetched-poster";
+        assert!(cache.failures.contains_key(key));
+        assert!(cache.inner.lock().unwrap().in_flight.is_empty());
+        // Moka uses wall time, GPUI's executor uses a simulated clock. Expire
+        // the failure explicitly before advancing the UI's cooldown timer.
+        cache.failures.invalidate(key);
+        cx.executor().advance_clock(IMAGE_RETRY_INTERVAL);
+        cx.run_until_parked();
+        assert!(
+            cache.inner.lock().unwrap().in_flight.contains(key),
+            "a failed external load must retry after cooldown on an idle page"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[gpui::test]
