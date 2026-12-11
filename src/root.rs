@@ -294,6 +294,14 @@ impl Root {
         self
     }
 
+    /// Override the native macOS traffic-light origin, measured from the content's
+    /// top-left corner. The default remains `WindowControlsPosition::default()`.
+    /// Use the same position in `window_options_with_controls_position` at creation.
+    pub fn with_window_controls_position(mut self, position: WindowControlsPosition) -> Self {
+        self.window_controls_pos = position;
+        self
+    }
+
     /// Automatically observe OS light/dark appearance changes and refresh the global `Palette`
     /// whenever `mode` is `ThemeMode::System`.
     pub fn observe_system_theme(
@@ -701,12 +709,9 @@ impl Render for Root {
                                 ToastKind::Success => {
                                     (p.elevated, p.success, p.text, "icons/check-circle.svg")
                                 }
-                                ToastKind::Warning => (
-                                    p.elevated,
-                                    p.warning,
-                                    p.text,
-                                    "icons/alert-triangle.svg",
-                                ),
+                                ToastKind::Warning => {
+                                    (p.elevated, p.warning, p.text, "icons/alert-triangle.svg")
+                                }
                                 ToastKind::Error => (
                                     p.toast_error_bg(),
                                     p.danger,

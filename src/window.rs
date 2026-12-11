@@ -14,7 +14,16 @@ pub const WINDOW_TOP_INSET: f32 = 46.0;
 /// Borderless players, floating windows and other specialized windows can still use
 /// GPUI's options directly.
 pub fn window_options(title: impl Into<SharedString>) -> WindowOptions {
-    let pos = WindowControlsPosition::default();
+    window_options_with_controls_position(title, WindowControlsPosition::default())
+}
+
+/// Standard window defaults with a custom macOS traffic-light origin.
+/// Pair with `Root::with_window_controls_position` to retain the origin after
+/// AppKit relayouts, resizing, or restoring the native controls.
+pub fn window_options_with_controls_position(
+    title: impl Into<SharedString>,
+    pos: WindowControlsPosition,
+) -> WindowOptions {
     WindowOptions {
         titlebar: Some(TitlebarOptions {
             title: Some(title.into()),
