@@ -114,7 +114,6 @@ impl RenderOnce for Slider {
         let show_thumb = self.show_thumb;
         let track_h = self.track_height;
         let on_change = self.on_change;
-        let dragging = Rc::new(Cell::new(false));
 
         let bar = div()
             .id(self.id)
@@ -125,8 +124,20 @@ impl RenderOnce for Slider {
             .when(!disabled, |el| el.cursor_pointer())
             .child(
                 canvas(
-                    |_, _, _| (),
-                    move |bounds: Bounds<Pixels>, _, window, _| {
+                    move |_, window, _| {
+                        // Scope state to the slider's element ID, retaining an active
+                        // gesture when on_change causes the consumer to rebuild us.
+                        window.with_global_id("slider-drag".into(), |id, window| {
+                            window.with_element_state(id, |previous: Option<Rc<Cell<bool>>>, _| {
+                                let dragging = previous.unwrap_or_default();
+                                if disabled {
+                                    dragging.set(false);
+                                }
+                                (dragging.clone(), dragging)
+                            })
+                        })
+                    },
+                    move |bounds: Bounds<Pixels>, dragging, window, _| {
                         let w = f32::from(bounds.size.width).max(1.0);
                         let h = f32::from(bounds.size.height);
                         let thumb_d = if show_thumb { 14.0 } else { 0.0 };

@@ -94,6 +94,19 @@ Wrap your root view in `Root::new(view, window, cx)` (or add `.child(window_drag
 manually after content) for top-edge dragging, double-click zoom, and unified
 toast/dialog/sheet overlays.
 
+The traffic-light origin defaults to 14 px from the left and 22 px from the top.
+Apps with a shorter title row can override it without changing other apps:
+
+```rust
+let controls = velorra::WindowControlsPosition { top: 16.0, ..Default::default() };
+let options = velorra::window_options_with_controls_position("My App", controls);
+// In the window's root constructor:
+let root = Root::new(view, window, cx).with_window_controls_position(controls);
+```
+
+The position is measured from the content view's top-left corner. Root reapplies
+it after native layout changes, including resizing and fullscreen restoration.
+
 ## Agent Debugging & Visual Verification
 
 The debug/automation bridge is **strictly opt-in at compile time** via the `debug-bridge` Cargo feature (disabled by default in `velorra`). Production release builds MUST NOT enable `debug-bridge`, ensuring that neither the bridge nor app-specific debug hooks are compiled into finished signed apps.

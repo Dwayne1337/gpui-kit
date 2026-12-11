@@ -76,7 +76,7 @@ pub use window::{
     WINDOW_TOP_INSET, WindowControlsPosition, configure_floating_window, floating_window_options,
     hide_window, set_window_controls_visible, show_window, stabilize_window_resize,
     window_drag_area, window_drag_region, window_drag_region_with_double_click, window_options,
-    window_resize_handles, window_titlebar,
+    window_options_with_controls_position, window_resize_handles, window_titlebar,
 };
 
 pub mod prelude {
@@ -116,7 +116,7 @@ pub mod prelude {
         WINDOW_TOP_INSET, WindowControlsPosition, configure_floating_window,
         floating_window_options, hide_window, set_window_controls_visible, show_window,
         stabilize_window_resize, window_drag_area, window_drag_region,
-        window_drag_region_with_double_click, window_options, window_resize_handles,
-        window_titlebar,
+        window_drag_region_with_double_click, window_options,
+        window_options_with_controls_position, window_resize_handles, window_titlebar,
     };
 }
